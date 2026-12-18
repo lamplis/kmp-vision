@@ -15,7 +15,10 @@
  */
 package io.github.lamplis.vision.camera
 
+import io.github.lamplis.vision.overlay.NormalizedRect
+import io.github.lamplis.vision.overlay.OverlayShape
 import kotlin.test.Test
+import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
@@ -25,4 +28,29 @@ class FrameCadenceTest {
         assertFalse(shouldAcceptFrame(nowMs = 1000L, lastAcceptedMs = 800L, minIntervalMs = 300L))
         assertTrue(shouldAcceptFrame(nowMs = 1100L, lastAcceptedMs = 800L, minIntervalMs = 300L))
     }
+
+    @Test
+    fun overlayAfterFrameKeepsOrReplacesThePreviousLabel() {
+        val previous = listOf(label("hello"))
+        val analyzed = listOf(label("world"))
+
+        assertEquals(
+            previous,
+            overlayAfterFrame(accepted = false, previous = previous, analyzed = emptyList()),
+        )
+        assertEquals(
+            analyzed,
+            overlayAfterFrame(accepted = true, previous = previous, analyzed = analyzed),
+        )
+        assertEquals(
+            emptyList(),
+            overlayAfterFrame(accepted = true, previous = previous, analyzed = emptyList()),
+        )
+    }
+
+    private fun label(text: String): OverlayShape.Label =
+        OverlayShape.Label(
+            bounds = NormalizedRect(left = 0f, top = 0f, right = 1f, bottom = 1f),
+            text = text,
+        )
 }

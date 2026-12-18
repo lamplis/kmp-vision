@@ -28,21 +28,34 @@ fun shouldAcceptFrame(
     minIntervalMs: Long,
 ): Boolean = nowMs - lastAcceptedMs >= minIntervalMs
 
+fun overlayAfterFrame(
+    accepted: Boolean,
+    previous: List<OverlayShape>,
+    analyzed: List<OverlayShape>,
+): List<OverlayShape> = if (accepted) analyzed else previous
+
 class LiveFramePump(
     private val minIntervalMs: Long = 300,
     private val analyzer: FrameAnalyzer,
 ) {
     private var lastAcceptedMs: Long = Long.MIN_VALUE
+    private var lastShapes: List<OverlayShape> = emptyList()
 
     suspend fun onFrame(
         frame: VisionCameraFrame,
         nowMs: Long,
     ): List<OverlayShape> {
         if (!shouldAcceptFrame(nowMs, lastAcceptedMs, minIntervalMs)) {
-            return emptyList()
+            return overlayAfterFrame(accepted = false, previous = lastShapes, analyzed = emptyList())
         }
-        val jpeg = frame.toJpeg() ?: return emptyList()
+        val jpeg = frame.toJpeg() ?: return overlayAfterFrame(accepted = false, previous = lastShapes, analyzed = emptyList())
         lastAcceptedMs = nowMs
-        return analyzer.analyze(jpeg)
+        lastShapes =
+            overlayAfterFrame(
+                accepted = true,
+                previous = lastShapes,
+                analyzed = analyzer.analyze(jpeg),
+            )
+        return lastShapes
     }
 }

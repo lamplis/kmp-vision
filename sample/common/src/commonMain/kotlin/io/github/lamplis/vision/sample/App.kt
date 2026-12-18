@@ -16,26 +16,34 @@
 package io.github.lamplis.vision.sample
 
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.Button
+import androidx.compose.material.MaterialTheme
 import androidx.compose.material.Scaffold
 import androidx.compose.material.SnackbarHost
 import androidx.compose.material.SnackbarHostState
 import androidx.compose.material.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -45,11 +53,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.unit.dp
-import io.github.lamplis.vision.camera.FrameAnalyzer
-import io.github.lamplis.vision.camera.LiveFramePump
 import io.github.lamplis.vision.camera.VisionCamera
 import io.github.lamplis.vision.camera.rememberVisionCameraState
 import io.github.lamplis.vision.ocr.createOcr
@@ -64,7 +71,6 @@ import io.github.lamplis.vision.sample.component.VisionCameraView
 import io.github.lamplis.vision.sample.component.VisionGalleryView
 import io.github.lamplis.vision.sample.style.VisionTheme
 import kotlinx.coroutines.launch
-import kotlin.time.Clock
 import io.github.lamplis.vision.overlay.NormalizedRect as OverlayRect
 
 @Composable
@@ -108,7 +114,10 @@ fun App() {
         )
 
     VisionTheme {
-        Scaffold(snackbarHost = { SnackbarHost(snackbarHostState) }) {
+        Scaffold(
+            modifier = Modifier.safeDrawingPadding(),
+            snackbarHost = { SnackbarHost(snackbarHostState) },
+        ) {
             Column(
                 modifier = Modifier.fillMaxSize(),
                 horizontalAlignment = Alignment.CenterHorizontally,
@@ -237,62 +246,125 @@ private fun ReadTextPage(
     DisposableEffect(recognizer) {
         onDispose { recognizer.close() }
     }
-    val pump =
-        remember(recognizer) {
-            LiveFramePump(
-                analyzer =
-                    FrameAnalyzer { jpeg ->
-                        recognizer.recognize(jpeg).flatMap { observation ->
-                            val bounds =
-                                OverlayRect(
-                                    left = observation.boundingBox.left,
-                                    top = observation.boundingBox.top,
-                                    right = observation.boundingBox.right,
-                                    bottom = observation.boundingBox.bottom,
-                                )
-                            listOf(
-                                OverlayShape.Rect(bounds),
-                                OverlayShape.Label(bounds, observation.text),
-                            )
-                        }
-                    },
-            )
-        }
+    var photo by remember { mutableStateOf<ByteArray?>(null) }
     var shapes by remember { mutableStateOf(emptyList<OverlayShape>()) }
-    val state =
-        rememberVisionCameraState(
-            onScannerFrame = { frame ->
-                frame.retainForAsyncAnalysis()
-                scope.launch {
-                    try {
-                        shapes = pump.onFrame(frame, Clock.System.now().toEpochMilliseconds())
-                    } finally {
-                        frame.releaseAfterAsyncAnalysis()
+    var lines by remember { mutableStateOf(emptyList<String>()) }
+    var message by remember { mutableStateOf("Tap Capture") }
+    val bitmap = remember(photo) { photo?.toImageBitmap() }
+
+    LaunchedEffect(photo) {
+        val input = photo ?: return@LaunchedEffect
+        message = "Recognizing…"
+        shapes = emptyList()
+        lines = emptyList()
+        val recognized = runCatching { recognizer.recognize(input) }.getOrDefault(emptyList())
+        shapes =
+            recognized.map { line ->
+                val bounds = line.boundingBox
+                OverlayShape.Rect(
+                    OverlayRect(
+                        left = bounds.left,
+                        top = bounds.top,
+                        right = bounds.right,
+                        bottom = bounds.bottom,
+                    ),
+                )
+            }
+        lines = recognized.map { it.text }
+        message = if (lines.isEmpty()) "No text found" else "${lines.size} lines"
+    }
+
+    if (photo == null) {
+        val state =
+            rememberVisionCameraState(
+                onCapture = { bytes ->
+                    scope.launch {
+                        if (bytes == null) {
+                            message = "Capture failed. Tap Capture."
+                        } else {
+                            photo = bytes
+                        }
                     }
-                }
-            },
-            onCapture = {},
-        )
-    Box(modifier) {
-        VisionCamera(
-            state = state,
-            modifier = Modifier.fillMaxSize(),
-        )
-        VisionOverlay(
-            shapes = shapes,
-            modifier = Modifier.fillMaxSize(),
-        )
-        Button(
-            onClick = state::capture,
-            modifier = Modifier.align(Alignment.BottomCenter),
-        ) {
-            Text("Capture")
+                },
+            )
+        Box(modifier) {
+            VisionCamera(
+                state = state,
+                modifier = Modifier.fillMaxSize(),
+            )
+            Button(
+                onClick = onBack,
+                modifier = Modifier.align(Alignment.TopStart),
+            ) {
+                Text("Back")
+            }
+            Button(
+                onClick = state::capture,
+                enabled = state.isCameraReady,
+                modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 24.dp),
+            ) {
+                Text("Capture")
+            }
         }
-        Button(
-            onClick = onBack,
-            modifier = Modifier.align(Alignment.TopStart),
+    } else {
+        Column(
+            modifier =
+                modifier
+                    .fillMaxSize()
+                    .background(MaterialTheme.colors.background)
+                    .verticalScroll(rememberScrollState()),
         ) {
-            Text("Back")
+            Button(onClick = onBack) {
+                Text("Back")
+            }
+            val captured = bitmap
+            if (captured != null && captured.width > 0 && captured.height > 0) {
+                Box(
+                    modifier =
+                        Modifier
+                            .fillMaxWidth()
+                            .aspectRatio(captured.width.toFloat() / captured.height.toFloat()),
+                ) {
+                    Image(
+                        bitmap = captured,
+                        contentDescription = "Captured page",
+                        modifier = Modifier.fillMaxSize(),
+                        contentScale = ContentScale.FillBounds,
+                    )
+                    VisionOverlay(
+                        shapes = shapes,
+                        modifier = Modifier.fillMaxSize(),
+                        strokeColor = Color(0xFF087D62),
+                        strokeWidth = 3.dp,
+                        labelColor = Color(0xFF087D62),
+                    )
+                }
+            } else {
+                Text(
+                    "The photo could not be shown.",
+                    modifier = Modifier.padding(16.dp),
+                )
+            }
+            Column(
+                modifier =
+                    Modifier
+                        .fillMaxWidth()
+                        .background(Color(0xFF172735))
+                        .padding(16.dp),
+            ) {
+                Text(message, color = Color.White)
+                lines.forEach { line ->
+                    Text(line, color = Color.White)
+                }
+                Button(onClick = {
+                    photo = null
+                    shapes = emptyList()
+                    lines = emptyList()
+                    message = "Tap Capture"
+                }) {
+                    Text("Retake")
+                }
+            }
         }
     }
 }

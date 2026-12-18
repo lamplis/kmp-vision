@@ -90,22 +90,18 @@ import platform.CoreGraphics.CGImageCreateWithImageInRect
 import platform.CoreGraphics.CGImageGetHeight
 import platform.CoreGraphics.CGImageGetWidth
 import platform.CoreGraphics.CGRectMake
+import platform.CoreGraphics.CGSizeMake
 import platform.CoreMedia.CMSampleBufferGetImageBuffer
 import platform.CoreMedia.CMSampleBufferRef
 import platform.CoreMedia.kCMPixelFormat_32BGRA
-import platform.CoreVideo.CVPixelBufferGetBaseAddress
-import platform.CoreVideo.CVPixelBufferGetDataSize
 import platform.CoreVideo.CVPixelBufferGetHeight
 import platform.CoreVideo.CVPixelBufferGetWidth
-import platform.CoreVideo.CVPixelBufferLockBaseAddress
-import platform.CoreVideo.CVPixelBufferUnlockBaseAddress
 import platform.Foundation.NSData
 import platform.Foundation.NSError
 import platform.Foundation.NSNotification
 import platform.Foundation.NSNotificationCenter
 import platform.Foundation.NSProcessInfo
 import platform.Foundation.NSSelectorFromString
-import platform.Foundation.dataWithBytes
 import platform.QuartzCore.CATransaction
 import platform.QuartzCore.kCATransactionDisableActions
 import platform.UIKit.UIColor
@@ -336,30 +332,13 @@ private fun BoxScope.RealDeviceCamera(
                 ) {
                     val photoData = didFinishProcessingPhoto.fileDataRepresentation()
                     if (photoData != null) {
-                        var uiImage = UIImage(photoData)
-                        if (uiImage.imageOrientation != UIImageOrientation.UIImageOrientationUp) {
-                            UIGraphicsBeginImageContextWithOptions(
-                                uiImage.size,
-                                false,
-                                uiImage.scale,
-                            )
-                            uiImage.drawInRect(
-                                CGRectMake(
-                                    x = 0.0,
-                                    y = 0.0,
-                                    width = uiImage.size.useContents { width },
-                                    height = uiImage.size.useContents { height },
-                                ),
-                            )
-                            val normalizedImage = UIGraphicsGetImageFromCurrentImageContext()
-                            UIGraphicsEndImageContext()
-                            uiImage = normalizedImage!!
+                        dispatch_async(dispatch_get_main_queue()) {
+                            onCapture(photoData.toUprightJpeg(previewLayer = null))
+                            capturePhotoStarted = false
                         }
-                        val imageData = UIImageJPEGRepresentation(uiImage, 0.9)
-                        val byteArray: ByteArray? = imageData?.toByteArray()
-                        onCapture(byteArray)
+                    } else {
+                        capturePhotoStarted = false
                     }
-                    capturePhotoStarted = false
                 }
             }
         }
@@ -851,14 +830,20 @@ class CameraFrameAnalyzerDelegate(
         )
         if (onFrame == null) return
 
-        CVPixelBufferLockBaseAddress(imageBuffer, 0uL)
-        val baseAddress = CVPixelBufferGetBaseAddress(imageBuffer)
-        val bufferSize = CVPixelBufferGetDataSize(imageBuffer)
-        val data = NSData.dataWithBytes(bytes = baseAddress, length = bufferSize)
-        CVPixelBufferUnlockBaseAddress(imageBuffer, 0uL)
-
-        val bytes = data.toByteArray()
-        onFrame.invoke(bytes)
+        val jpeg =
+            VisionCameraFrame(
+                sourcePixelBuffer = imageBuffer,
+                metadata =
+                    VisionFrameMetadata(
+                        width = CVPixelBufferGetWidth(imageBuffer).toInt(),
+                        height = CVPixelBufferGetHeight(imageBuffer).toInt(),
+                        rotationDegrees = fromConnection.toRotationDegrees(),
+                        timestampMillis = 0L,
+                    ),
+            ).toJpeg(quality = 0.7, maxLongEdge = 480) ?: return
+        dispatch_async(dispatch_get_main_queue()) {
+            onFrame.invoke(jpeg)
+        }
     }
 }
 
@@ -903,42 +888,48 @@ class PhotoCaptureDelegate(
         error: NSError?,
     ) {
         val photoData = didFinishProcessingPhoto.fileDataRepresentation()
-        if (photoData != null) {
-            var uiImage = UIImage(photoData)
-            if (uiImage.imageOrientation != UIImageOrientation.UIImageOrientationUp) {
-                UIGraphicsBeginImageContextWithOptions(
-                    uiImage.size,
-                    false,
-                    uiImage.scale,
-                )
-                uiImage.drawInRect(
-                    CGRectMake(
-                        x = 0.0,
-                        y = 0.0,
-                        width = uiImage.size.useContents { width },
-                        height = uiImage.size.useContents { height },
-                    ),
-                )
-                val normalizedImage = UIGraphicsGetImageFromCurrentImageContext()
-                UIGraphicsEndImageContext()
-                uiImage = normalizedImage!!
-            }
-
-            // Apple's recommended approach: convert the visible preview-layer rect to normalized
-            // capture-output coordinates, then crop the captured image to that rect. This makes
-            // the saved photo match what the preview layer was displaying.
-            // https://developer.apple.com/documentation/avfoundation/avcapturevideopreviewlayer/1623501-metadataoutputrectconverted
-            val previewLayer = previewLayerProvider()
-            if (previewLayer != null) {
-                cropImageToPreviewLayer(uiImage, previewLayer)?.let { uiImage = it }
-            }
-
-            val imageData = UIImageJPEGRepresentation(uiImage, 0.9)
-            val byteArray: ByteArray? = imageData?.toByteArray()
-            onCapture(byteArray)
+        if (photoData == null) {
+            onCaptureEnd()
+            return
         }
-        onCaptureEnd()
+        val previewLayer = previewLayerProvider()
+        // UIKit image contexts are blank when created off the main thread, which is where
+        // AVCapture delivers this callback. Draw on the main queue, and keep the camera JPEG
+        // if that draw fails.
+        dispatch_async(dispatch_get_main_queue()) {
+            onCapture(photoData.toUprightJpeg(previewLayer))
+            onCaptureEnd()
+        }
     }
+}
+
+@OptIn(ExperimentalForeignApi::class)
+private fun NSData.toUprightJpeg(previewLayer: AVCaptureVideoPreviewLayer?): ByteArray? {
+    val original = toByteArray()
+    val uiImage = UIImage(this)
+    if (uiImage.imageOrientation == UIImageOrientation.UIImageOrientationUp && previewLayer == null) {
+        return original
+    }
+    val oriented = uiImage.drawnUpright() ?: return original
+    val cropped =
+        if (previewLayer != null) {
+            cropImageToPreviewLayer(oriented, previewLayer) ?: oriented
+        } else {
+            oriented
+        }
+    return UIImageJPEGRepresentation(cropped, 0.9)?.toByteArray() ?: original
+}
+
+@OptIn(ExperimentalForeignApi::class)
+private fun UIImage.drawnUpright(): UIImage? {
+    val width = size.useContents { width }
+    val height = size.useContents { height }
+    if (width < 1.0 || height < 1.0) return null
+    UIGraphicsBeginImageContextWithOptions(CGSizeMake(width, height), true, scale)
+    drawInRect(CGRectMake(0.0, 0.0, width, height))
+    val drawn = UIGraphicsGetImageFromCurrentImageContext()
+    UIGraphicsEndImageContext()
+    return drawn
 }
 
 @OptIn(ExperimentalForeignApi::class)

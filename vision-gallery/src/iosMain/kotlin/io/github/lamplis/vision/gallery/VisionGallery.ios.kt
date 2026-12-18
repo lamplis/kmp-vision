@@ -19,7 +19,9 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
@@ -34,6 +36,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -54,21 +57,33 @@ import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.jetbrains.skia.Image
 import platform.CoreGraphics.CGSize
 import platform.CoreGraphics.CGSizeMake
 import platform.Foundation.NSPredicate
+import platform.Foundation.NSSortDescriptor
+import platform.Photos.PHAccessLevelReadWrite
 import platform.Photos.PHAsset
 import platform.Photos.PHAssetMediaTypeImage
+import platform.Photos.PHAuthorizationStatus
 import platform.Photos.PHAuthorizationStatusAuthorized
+import platform.Photos.PHAuthorizationStatusLimited
+import platform.Photos.PHAuthorizationStatusNotDetermined
 import platform.Photos.PHFetchOptions
 import platform.Photos.PHImageContentModeAspectFill
 import platform.Photos.PHImageManager
 import platform.Photos.PHImageRequestOptions
+import platform.Photos.PHImageRequestOptionsDeliveryModeFastFormat
+import platform.Photos.PHImageRequestOptionsDeliveryModeHighQualityFormat
+import platform.Photos.PHImageRequestOptionsResizeModeExact
+import platform.Photos.PHImageRequestOptionsResizeModeFast
 import platform.Photos.PHPhotoLibrary
 import platform.UIKit.UIImage
 import platform.UIKit.UIImageJPEGRepresentation
+import platform.darwin.dispatch_async
+import platform.darwin.dispatch_get_main_queue
 import platform.posix.memcpy
 
 @OptIn(ExperimentalMaterialApi::class)
@@ -84,12 +99,14 @@ actual fun VisionGallery(
     permissionDeniedContent: @Composable () -> Unit,
     onImageSelected: (ByteArray?) -> Unit,
 ) {
-    val imageFlow = remember { MutableSharedFlow<List<UIImage>>(replay = 1) }
+    val imageFlow = remember { MutableSharedFlow<List<GalleryPhoto>>(replay = 1) }
     val images by imageFlow.collectAsState(initial = emptyList())
     var isLoading by remember { mutableStateOf(true) }
+    val photoAccess = rememberPhotoAccess()
+    val scope = rememberCoroutineScope()
 
     Box(modifier = modifier.background(backgroundColor)) {
-        if (checkPhotoLibraryAuthorization()) {
+        if (photoAccess == PhotoAccess.Granted) {
             LaunchedEffect(Unit) {
                 fetchImagesFromGalleryAsFlow().collectLatest { fetchedImages ->
                     imageFlow.emit(fetchedImages)
@@ -108,9 +125,13 @@ actual fun VisionGallery(
                     verticalArrangement = Arrangement.spacedBy(state.itemSpacing.dp),
                 ) {
                     item(span = { GridItemSpan(maxLineSpan) }) { header() }
-                    items(images.size) { index ->
-                        val imageByteArray = images[index].toByteArray()
-                        imageByteArray?.toImageBitmap()?.let {
+                    items(images.size, key = { images[it].asset.localIdentifier }) { index ->
+                        val photo = images[index]
+                        val bitmap =
+                            remember(photo.asset.localIdentifier) {
+                                photo.thumbnail.toImageBitmap(quality = 0.8)
+                            }
+                        if (bitmap != null) {
                             Card(
                                 shape = RoundedCornerShape(state.cornerSize.dp),
                                 modifier =
@@ -118,11 +139,13 @@ actual fun VisionGallery(
                                         .aspectRatio(1f)
                                         .clip(RoundedCornerShape(state.cornerSize.dp)),
                                 onClick = {
-                                    onImageSelected(imageByteArray)
+                                    scope.launch {
+                                        photo.asset.loadSelectedJpeg()?.let(onImageSelected)
+                                    }
                                 },
                             ) {
                                 Image(
-                                    bitmap = it,
+                                    bitmap = bitmap,
                                     contentDescription = null,
                                     contentScale = ContentScale.Crop,
                                 )
@@ -132,12 +155,26 @@ actual fun VisionGallery(
                 }
             }
         } else {
-            permissionDeniedContent()
+            Column(Modifier.fillMaxSize()) {
+                header()
+                Box(Modifier.weight(1f)) {
+                    if (photoAccess == PhotoAccess.Requesting) {
+                        progressIndicator()
+                    } else {
+                        permissionDeniedContent()
+                    }
+                }
+            }
         }
     }
 }
 
-private fun CoroutineScope.fetchImagesFromGalleryAsFlow(): Flow<List<UIImage>> =
+private class GalleryPhoto(
+    val asset: PHAsset,
+    val thumbnail: UIImage,
+)
+
+private fun CoroutineScope.fetchImagesFromGalleryAsFlow(): Flow<List<GalleryPhoto>> =
     flow {
         val images = fetchImagesFromGallery()
         emit(images)
@@ -146,50 +183,108 @@ private fun CoroutineScope.fetchImagesFromGalleryAsFlow(): Flow<List<UIImage>> =
     }.flowOn(Dispatchers.IO)
 
 @OptIn(ExperimentalForeignApi::class)
-private suspend fun fetchImagesFromGallery(): List<UIImage> =
+private suspend fun fetchImagesFromGallery(): List<GalleryPhoto> =
     withContext(Dispatchers.Default) {
         val fetchOptions =
             PHFetchOptions().apply {
                 predicate = NSPredicate.predicateWithFormat("mediaType = %d", PHAssetMediaTypeImage)
+                sortDescriptors = listOf(NSSortDescriptor.sortDescriptorWithKey("creationDate", ascending = false))
+                fetchLimit = 60u
             }
         val photos = PHAsset.fetchAssetsWithOptions(fetchOptions)
         (0 until photos.count.toInt()).mapNotNull { index ->
             val asset = photos.objectAtIndex(index.toULong()) as PHAsset
-            asset.getAssetThumbnail(CGSizeMake(asset.pixelWidth.toDouble(), asset.pixelHeight.toDouble()))
+            val thumbnail =
+                asset.requestImage(
+                    targetSize = CGSizeMake(256.0, 256.0),
+                    resizeMode = PHImageRequestOptionsResizeModeFast,
+                    deliveryMode = PHImageRequestOptionsDeliveryModeFastFormat,
+                    networkAccessAllowed = false,
+                )
+            thumbnail?.let { GalleryPhoto(asset, it) }
         }
     }
 
 @OptIn(ExperimentalForeignApi::class)
-private suspend fun PHAsset.getAssetThumbnail(targetSize: CValue<CGSize>): UIImage? =
+private suspend fun PHAsset.loadSelectedJpeg(): ByteArray? =
     withContext(Dispatchers.Default) {
-        var image: UIImage? = null
-        val options =
-            PHImageRequestOptions().apply {
-                setSynchronous(true)
-                setNetworkAccessAllowed(true)
-            }
-        PHImageManager.defaultManager().requestImageForAsset(
-            this@getAssetThumbnail,
-            targetSize,
-            PHImageContentModeAspectFill,
-            options,
-        ) { uiImage, _ ->
-            image = uiImage
-        }
-        image
+        requestImage(
+            targetSize = CGSizeMake(1600.0, 1600.0),
+            resizeMode = PHImageRequestOptionsResizeModeExact,
+            deliveryMode = PHImageRequestOptionsDeliveryModeHighQualityFormat,
+            networkAccessAllowed = true,
+        )?.toByteArray(quality = 0.8)
     }
 
 @OptIn(ExperimentalForeignApi::class)
-private fun UIImage.toByteArray(): ByteArray? {
-    val jpegData = UIImageJPEGRepresentation(this, 1.0) ?: return null
+private fun PHAsset.requestImage(
+    targetSize: CValue<CGSize>,
+    resizeMode: platform.Photos.PHImageRequestOptionsResizeMode,
+    deliveryMode: platform.Photos.PHImageRequestOptionsDeliveryMode,
+    networkAccessAllowed: Boolean,
+): UIImage? {
+    var image: UIImage? = null
+    val options =
+        PHImageRequestOptions().apply {
+            setSynchronous(true)
+            setNetworkAccessAllowed(networkAccessAllowed)
+            setResizeMode(resizeMode)
+            setDeliveryMode(deliveryMode)
+        }
+    PHImageManager.defaultManager().requestImageForAsset(
+        this,
+        targetSize,
+        PHImageContentModeAspectFill,
+        options,
+    ) { uiImage, _ ->
+        image = uiImage
+    }
+    return image
+}
+
+@OptIn(ExperimentalForeignApi::class)
+private fun UIImage.toByteArray(quality: Double): ByteArray? {
+    val jpegData = UIImageJPEGRepresentation(this, quality) ?: return null
     return ByteArray(jpegData.length.toInt()).apply {
         memcpy(this.refTo(0), jpegData.bytes, jpegData.length)
     }
 }
 
-private fun ByteArray.toImageBitmap(): ImageBitmap = Image.makeFromEncoded(this).toComposeImageBitmap()
-
-private fun checkPhotoLibraryAuthorization(): Boolean {
-    val status = PHPhotoLibrary.authorizationStatus()
-    return status == PHAuthorizationStatusAuthorized
+private fun UIImage.toImageBitmap(quality: Double): ImageBitmap? {
+    val bytes = toByteArray(quality) ?: return null
+    return Image.makeFromEncoded(bytes).toComposeImageBitmap()
 }
+
+private enum class PhotoAccess {
+    Requesting,
+    Granted,
+    Denied,
+}
+
+@Composable
+private fun rememberPhotoAccess(): PhotoAccess {
+    var access by remember { mutableStateOf(currentPhotoAccess()) }
+    LaunchedEffect(Unit) {
+        val status = PHPhotoLibrary.authorizationStatusForAccessLevel(PHAccessLevelReadWrite)
+        if (status == PHAuthorizationStatusNotDetermined) {
+            PHPhotoLibrary.requestAuthorizationForAccessLevel(PHAccessLevelReadWrite) { newStatus ->
+                dispatch_async(dispatch_get_main_queue()) {
+                    access = newStatus.toPhotoAccess()
+                }
+            }
+        } else {
+            access = status.toPhotoAccess()
+        }
+    }
+    return access
+}
+
+private fun currentPhotoAccess(): PhotoAccess =
+    PHPhotoLibrary.authorizationStatusForAccessLevel(PHAccessLevelReadWrite).toPhotoAccess()
+
+private fun PHAuthorizationStatus.toPhotoAccess(): PhotoAccess =
+    when (this) {
+        PHAuthorizationStatusAuthorized, PHAuthorizationStatusLimited -> PhotoAccess.Granted
+        PHAuthorizationStatusNotDetermined -> PhotoAccess.Requesting
+        else -> PhotoAccess.Denied
+    }

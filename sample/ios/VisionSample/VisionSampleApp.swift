@@ -13,7 +13,7 @@ struct VisionSampleApp: App {
     var body: some Scene {
         WindowGroup {
             ComposeView()
-                .ignoresSafeArea(.all, edges: .bottom)
+                .ignoresSafeArea()
         }
     }
 }
