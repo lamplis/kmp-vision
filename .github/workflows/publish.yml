@@ -32,7 +32,24 @@ jobs:
           ORG_GRADLE_PROJECT_signingInMemoryKey: ${{ secrets.SIGNING_KEY }}
           ORG_GRADLE_PROJECT_signingInMemoryKeyPassword: ${{ secrets.SIGNING_PASSWORD }}
 
+      - name: Compose release notes
+        run: |
+          if [ ! -f RELEASE_NOTES.md ]; then
+            echo "RELEASE_NOTES.md is required. Write a short Summary of the user-visible changes before tagging."
+            exit 1
+          fi
+          previous=$(git tag --sort=-v:refname | awk -v current="${GITHUB_REF_NAME}" '$0 != current { print; exit }')
+          {
+            cat RELEASE_NOTES.md
+            echo
+            if [ -n "$previous" ]; then
+              echo "**Full Changelog**: https://github.com/lamplis/kmp-vision/compare/${previous}...${GITHUB_REF_NAME}"
+            else
+              echo "**Full Changelog**: https://github.com/lamplis/kmp-vision/commits/${GITHUB_REF_NAME}"
+            fi
+          } > release_body.md
+
       - name: GitHub release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
-          generate_release_notes: true
+          body_path: release_body.md
