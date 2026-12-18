@@ -15,189 +15,45 @@
  */
 package io.github.lamplis.vision.gallery
 
-import android.Manifest
-import android.content.Context
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
-import android.graphics.Matrix
-import android.media.ExifInterface
-import android.net.Uri
-import android.os.Build
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.aspectRatio
-import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.lazy.grid.LazyGridState
-import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.Card
-import androidx.compose.material.ExperimentalMaterialApi
+import androidx.compose.material.Button
+import androidx.compose.material.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.unit.dp
-import androidx.lifecycle.viewmodel.compose.viewModel
-import androidx.paging.compose.LazyPagingItems
-import androidx.paging.compose.collectAsLazyPagingItems
-import com.google.accompanist.permissions.ExperimentalPermissionsApi
-import com.google.accompanist.permissions.isGranted
-import com.google.accompanist.permissions.rememberPermissionState
-import com.google.accompanist.permissions.shouldShowRationale
-import io.github.lamplis.vision.gallery.model.VisionMediaImage
-import io.github.lamplis.vision.gallery.repository.VisionGalleryRepositoryImpl
-import io.github.lamplis.vision.gallery.viewmodel.VisionGalleryViewModel
-import io.github.lamplis.vision.gallery.viewmodel.VisionGalleryViewModelFactory
-import java.io.ByteArrayOutputStream
+import io.github.lamplis.vision.picker.SelectionMode
+import io.github.lamplis.vision.picker.rememberImagePickerLauncher
 
-@OptIn(ExperimentalMaterialApi::class, ExperimentalPermissionsApi::class)
 @ExperimentalVisionGalleryApi
 @Composable
 actual fun VisionGallery(
     modifier: Modifier,
-    state: GalleryPickerState,
-    lazyGridState: LazyGridState,
+    @Suppress("UNUSED_PARAMETER") state: GalleryPickerState,
+    @Suppress("UNUSED_PARAMETER") lazyGridState: LazyGridState,
     backgroundColor: Color,
     header: @Composable () -> Unit,
     progressIndicator: @Composable () -> Unit,
     permissionDeniedContent: @Composable () -> Unit,
     onImageSelected: (ByteArray?) -> Unit,
 ) {
-    val context = LocalContext.current
-
-    val storagePermissionState =
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            rememberPermissionState(
-                Manifest.permission.READ_MEDIA_IMAGES,
-            )
-        } else {
-            rememberPermissionState(
-                Manifest.permission.READ_EXTERNAL_STORAGE,
-            )
-        }
-
-    val visionGalleryViewModel: VisionGalleryViewModel =
-        viewModel(
-            factory =
-                VisionGalleryViewModelFactory(
-                    VisionGalleryRepositoryImpl(
-                        context,
-                    ),
-                ),
+    val scope = rememberCoroutineScope()
+    val picker =
+        rememberImagePickerLauncher(
+            selectionMode = SelectionMode.Single,
+            scope = scope,
+            onResult = { images ->
+                val selected = images.firstOrNull()
+                if (selected != null) onImageSelected(selected)
+            },
         )
-
-    val lazyVisionGalleryImages: LazyPagingItems<VisionMediaImage> =
-        visionGalleryViewModel.getImages().collectAsLazyPagingItems()
-
-    Box(modifier = modifier.background(backgroundColor)) {
-        if (storagePermissionState.status.isGranted) {
-            Column(modifier = modifier.background(backgroundColor)) {
-                header()
-
-                LazyVerticalGrid(
-                    columns = GridCells.Fixed(state.columns),
-                    state = lazyGridState,
-                    contentPadding = PaddingValues(horizontal = state.contentPadding.dp),
-                    horizontalArrangement = Arrangement.spacedBy(state.itemSpacing.dp),
-                    verticalArrangement = Arrangement.spacedBy(state.itemSpacing.dp),
-                ) {
-                    items(
-                        count = lazyVisionGalleryImages.itemCount,
-                        key = { index ->
-                            lazyVisionGalleryImages.peek(index)?.id ?: index
-                        },
-                    ) { index ->
-                        lazyVisionGalleryImages[index]?.let { photo ->
-                            val bitmap = getOriginalImageByteArray(context, photo.uri)?.toBitmap()
-                            bitmap?.let {
-                                Card(
-                                    shape = RoundedCornerShape(state.cornerSize.dp),
-                                    modifier = Modifier.aspectRatio(1f),
-                                    onClick = {
-                                        onImageSelected(
-                                            getOriginalImageByteArray(
-                                                context,
-                                                photo.uri,
-                                            ),
-                                        )
-                                    },
-                                ) {
-                                    Image(
-                                        bitmap = it.asImageBitmap(),
-                                        contentDescription = null,
-                                        contentScale = ContentScale.Crop,
-                                        modifier = Modifier.clip(shape = RoundedCornerShape(state.cornerSize.dp)),
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        } else {
-            if (storagePermissionState.status.shouldShowRationale) {
-                permissionDeniedContent()
-            } else {
-                LaunchedEffect(Unit) {
-                    storagePermissionState.launchPermissionRequest()
-                }
-            }
-        }
+    LaunchedEffect(Unit) { picker.launch() }
+    Column(modifier = modifier.fillMaxSize().background(backgroundColor)) {
+        header()
+        Button(onClick = { picker.launch() }) { Text("Choose a photo") }
     }
 }
-
-private fun getOriginalImageByteArray(
-    context: Context,
-    uri: Uri,
-): ByteArray? =
-    context.contentResolver.openInputStream(uri)?.use { inputStream ->
-        val bitmap = BitmapFactory.decodeStream(inputStream)
-        val rotatedBitmap = rotateImageIfRequired(context, bitmap, uri)
-
-        ByteArrayOutputStream()
-            .apply {
-                rotatedBitmap.compress(Bitmap.CompressFormat.JPEG, 100, this)
-            }.toByteArray()
-    }
-
-private fun rotateImageIfRequired(
-    context: Context,
-    bitmap: Bitmap,
-    uri: Uri,
-): Bitmap {
-    val inputStream = context.contentResolver.openInputStream(uri) ?: return bitmap
-    val exif = ExifInterface(inputStream)
-    val orientation =
-        exif.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
-
-    val matrix = Matrix()
-    when (orientation) {
-        ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
-        ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
-        ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
-        ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.preScale(-1.0f, 1.0f)
-        ExifInterface.ORIENTATION_FLIP_VERTICAL -> {
-            matrix.preScale(1.0f, -1.0f)
-        }
-        ExifInterface.ORIENTATION_TRANSPOSE -> {
-            matrix.preScale(-1.0f, 1.0f)
-            matrix.postRotate(270f)
-        }
-        ExifInterface.ORIENTATION_TRANSVERSE -> {
-            matrix.preScale(-1.0f, 1.0f)
-            matrix.postRotate(90f)
-        }
-    }
-
-    return Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
-}
-
-private fun ByteArray.toBitmap(): Bitmap = BitmapFactory.decodeByteArray(this, 0, this.size)

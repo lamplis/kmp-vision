@@ -74,10 +74,7 @@ kotlin {
             implementation(compose.material)
         }
         androidMain.dependencies {
-            implementation(libs.androidx.lifecycle.viewmodelCompose)
-            implementation(libs.accompanist.permissions)
-            implementation(libs.paging.common)
-            implementation(libs.paging.compose.common)
+            implementation(projects.visionPicker)
         }
     }
 }
